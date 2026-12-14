@@ -331,6 +331,7 @@ async def send_whatsapp_text(to_phone: str, text: str) -> None:
     }
     async with httpx.AsyncClient(timeout=15.0) as client:
         r = await client.post(url, headers=headers, json=payload)
+        print(f"[WA API RESP {r.status_code}]: {r.text}")
         if r.status_code >= 400:
             print("WhatsApp send error:", r.status_code, r.text)
 
@@ -615,6 +616,9 @@ async def receive_message(request: Request):
     for entry in data.get("entry", []):
         for change in entry.get("changes", []):
             value = change.get("value", {})
+            for status in value.get("statuses", []):
+                if status.get("status") == "failed" or status.get("errors"):
+                    print(f"[WA DELIVERY FAILED]: {status}")
             for message in value.get("messages", []):
                 if message.get("type") == "text":
                     sender = message.get("from", "")
