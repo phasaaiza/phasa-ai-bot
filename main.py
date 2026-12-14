@@ -1,27 +1,594 @@
+import json
 import os
-from fastapi import FastAPI, Request, Response, HTTPException
+import re
+from typing import Any, Dict, List, Optional
+
+import httpx
+from fastapi import FastAPI, HTTPException, Request, Response
+from google import genai
 
 app = FastAPI(title="Phasa AI CAPS Tutor")
 
 VERIFY_TOKEN = os.getenv("VERIFY_TOKEN", "phasa_verify_2026")
+WHATSAPP_TOKEN = os.getenv("WHATSAPP_TOKEN", "")
+PHONE_NUMBER_ID = os.getenv("PHONE_NUMBER_ID", "")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+TURSO_DATABASE_URL = os.getenv("TURSO_DATABASE_URL", "")
+TURSO_AUTH_TOKEN = os.getenv("TURSO_AUTH_TOKEN", "")
+
+SUBJECTS = [
+    "Mathematics",
+    "Natural Sciences",
+    "English",
+    "EMS",
+    "Social Sciences",
+    "Technology",
+    "Life Orientation",
+    "Creative Arts",
+]
+
+# Starter CAPS excerpts for quick testing (expand with official DBE Grade 8 & 9 textbook chunks)
+CAPS_KB: List[Dict[str, str]] = [
+    {
+        "grade": "8",
+        "subject": "Mathematics",
+        "topic": "Exponents & Algebraic Expressions",
+        "text": "CAPS Gr 8 Maths: Product rule for exponents a^m * a^n = a^(m+n); quotient rule a^m / a^n = a^(m-n) (a != 0); power of a power (a^m)^n = a^(m*n). Algebraic expressions combine variables, constants, and coefficients using addition/subtraction to separate terms.",
+    },
+    {
+        "grade": "9",
+        "subject": "Mathematics",
+        "topic": "Products, Factorisation & Equations",
+        "text": "CAPS Gr 9 Maths: Difference of two squares a^2 - b^2 = (a - b)(a + b). Quadratic trinomials x^2 + bx + c factor into (x + p)(x + q) where p+q=b and p*q=c. Solve linear equations by isolating the variable and checking solutions.",
+    },
+    {
+        "grade": "8",
+        "subject": "Natural Sciences",
+        "topic": "Matter, Atoms & Particle Model",
+        "text": "CAPS Gr 8 NS: Matter consists of particles (atoms, molecules, compounds). Solids have tightly packed particles vibrating in fixed positions; liquids slide past each other; gases move freely with large spaces. Elements appear on the Periodic Table with symbols and atomic numbers.",
+    },
+    {
+        "grade": "9",
+        "subject": "Natural Sciences",
+        "topic": "Cells, Systems & Chemical Reactions",
+        "text": "CAPS Gr 9 NS: Plant and animal cells contain organelles including nucleus, mitochondria, and cell membrane; plant cells also have a cell wall, chloroplasts, and large vacuole. In chemical reactions, reactants rearrange into products while conserving mass.",
+    },
+    {
+        "grade": "8",
+        "subject": "EMS",
+        "topic": "Accounting Equation & Source Documents",
+        "text": "CAPS Gr 8 EMS: The accounting equation is Assets = Equity + Liabilities. Source documents include cash register slips/till slips, receipts, invoices, and EFT/bank statements.",
+    },
+]
+
+# Fallback in-memory store if Turso is not configured yet
+MEM_DB: Dict[str, Any] = {
+    "sessions": {},
+    "parents": {},
+    "students": {},
+    "leaderboard": [],
+}
+
+
+def turso_http_url() -> str:
+    url = TURSO_DATABASE_URL.strip()
+    if url.startswith("libsql://"):
+        url = "https://" + url[len("libsql://") :]
+    if url and not url.endswith("/v2/pipeline"):
+        url = url.rstrip("/") + "/v2/pipeline"
+    return url
+
+
+def _arg(val: Any) -> Dict[str, Any]:
+    if val is None:
+        return {"type": "null"}
+    if isinstance(val, int):
+        return {"type": "integer", "value": str(val)}
+    return {"type": "text", "value": str(val)}
+
+
+async def db_execute(sql: str, params: Optional[List[Any]] = None) -> List[List[Any]]:
+    endpoint = turso_http_url()
+    if not endpoint or not TURSO_AUTH_TOKEN:
+        return _mem_execute(sql, params or [])
+
+    stmt: Dict[str, Any] = {"sql": sql}
+    if params:
+        stmt["args"] = [_arg(p) for p in params]
+
+    payload = {
+        "requests": [
+            {"type": "execute", "stmt": stmt},
+            {"type": "close"},
+        ]
+    }
+    headers = {
+        "Authorization": f"Bearer {TURSO_AUTH_TOKEN.strip()}",
+        "Content-Type": "application/json",
+    }
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.post(endpoint, headers=headers, json=payload)
+        resp.raise_for_status()
+        data = resp.json()
+
+    results = data.get("results", [])
+    if not results or results[0].get("type") == "error":
+        err = results[0].get("error", {}) if results else {}
+        raise RuntimeError(f"Turso query error: {err}")
+
+    rows_raw = results[0].get("response", {}).get("result", {}).get("rows", [])
+    parsed_rows: List[List[Any]] = []
+    for r in rows_raw:
+        row_vals = []
+        for cell in r:
+            ctype = cell.get("type")
+            if ctype == "null":
+                row_vals.append(None)
+            elif ctype == "integer":
+                row_vals.append(int(cell.get("value", 0)))
+            else:
+                row_vals.append(cell.get("value", ""))
+        parsed_rows.append(row_vals)
+    return parsed_rows
+
+
+def _mem_execute(sql: str, params: List[Any]) -> List[List[Any]]:
+    s = " ".join(sql.strip().split()).lower()
+    if s.startswith("create table") or s.startswith("create index"):
+        return []
+    if "from sessions where phone =" in s:
+        rec = MEM_DB["sessions"].get(params[0])
+        return [[rec["state"], rec["data_json"]]] if rec else []
+    if "insert into sessions" in s:
+        MEM_DB["sessions"][params[0]] = {"state": params[1], "data_json": params[2]}
+        return []
+    if "delete from sessions where phone =" in s:
+        MEM_DB["sessions"].pop(params[0], None)
+        return []
+    if "from students where phone =" in s:
+        st = MEM_DB["students"].get(params[0])
+        if st:
+            return [[st["phone"], st["parent_phone"], st["alias"], st["grade"], st["points"], st["active"]]]
+        return []
+    if "insert into students" in s:
+        MEM_DB["students"][params[0]] = {
+            "phone": params[0],
+            "parent_phone": params[1],
+            "alias": params[2],
+            "grade": int(params[3]),
+            "points": int(params[4]),
+            "active": int(params[5]),
+        }
+        return []
+    if "update students set points = points +" in s:
+        pts_add, phone = int(params[0]), params[1]
+        if phone in MEM_DB["students"]:
+            MEM_DB["students"][phone]["points"] += pts_add
+        return []
+    if "from students where grade =" in s and "limit 5" in s:
+        grade = int(params[0])
+        matching = [
+            [v["alias"], v["points"]]
+            for v in MEM_DB["students"].values()
+            if v["grade"] == grade and v["active"] == 1
+        ]
+        matching.sort(key=lambda x: x[1], reverse=True)
+        return matching[:5]
+    return []
+
+
+async def init_db() -> None:
+    await db_execute(
+        """
+        CREATE TABLE IF NOT EXISTS parents (
+            phone TEXT PRIMARY KEY,
+            child_phone TEXT,
+            grade INTEGER,
+            alias TEXT,
+            status TEXT DEFAULT 'PENDING',
+            amount_zar INTEGER DEFAULT 200
+        )
+        """
+    )
+    await db_execute(
+        """
+        CREATE TABLE IF NOT EXISTS students (
+            phone TEXT PRIMARY KEY,
+            parent_phone TEXT,
+            alias TEXT,
+            grade INTEGER,
+            points INTEGER DEFAULT 0,
+            active INTEGER DEFAULT 1
+        )
+        """
+    )
+    await db_execute(
+        """
+        CREATE TABLE IF NOT EXISTS sessions (
+            phone TEXT PRIMARY KEY,
+            state TEXT,
+            data_json TEXT
+        )
+        """
+    )
+
+
+def normalize_za_phone(raw: str) -> Optional[str]:
+    digits = re.sub(r"\D", "", raw)
+    if digits.startswith("0") and len(digits) == 10:
+        return "27" + digits[1:]
+    if digits.startswith("27") and len(digits) == 11:
+        return digits
+    return None
+
+
+def retrieve_caps_context(grade: int, subject: str, question: str) -> str:
+    q_words = set(re.findall(r"[a-z0-9]+", question.lower()))
+    scored = []
+    for chunk in CAPS_KB:
+        if chunk["grade"] != str(grade):
+            continue
+        score = 3 if chunk["subject"].lower() == subject.lower() else 0
+        c_words = set(re.findall(r"[a-z0-9]+", chunk["text"].lower() + " " + chunk["topic"].lower()))
+        score += len(q_words & c_words)
+        scored.append((score, chunk))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    top_chunks = [c for s, c in scored[:2] if s > 0]
+    if not top_chunks:
+        top_chunks = [c for c in CAPS_KB if c["grade"] == str(grade)][:2]
+    return "\n\n".join(f"[{c['subject']} - {c['topic']}]: {c['text']}" for c in top_chunks)
+
+
+def ask_caps_ai(grade: int, subject: str, question: str) -> str:
+    if not GEMINI_API_KEY:
+        return "AI key not configured yet. Please set GEMINI_API_KEY in Render."
+    context = retrieve_caps_context(grade, subject, question)
+    client = genai.Client(api_key=GEMINI_API_KEY)
+    prompt = (
+        f"You are Phasa AI, a friendly, encouraging South African CAPS tutor for Grade {grade} {subject}.\n"
+        f"Use the CAPS curriculum notes below as your primary ground truth. Keep explanations clear, structured, "
+        f"and concise for WhatsApp. If something goes beyond Grade {grade} CAPS, clearly say so.\n\n"
+        f"CAPS NOTES:\n{context}\n\n"
+        f"STUDENT QUESTION: {question}"
+    )
+    resp = client.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=prompt,
+    )
+    return (resp.text or "I could not generate an answer right now. Try again.").strip()
+
+
+def generate_game_question(grade: int, subject: str) -> Dict[str, Any]:
+    fallback = {
+        "q": f"Grade {grade} {subject} Quick Check: What is 3^2 + 4^2?",
+        "options": {"A": "12", "B": "25", "C": "49", "D": "14"},
+        "answer": "B",
+        "tip": "3^2 = 9 and 4^2 = 16; 9 + 16 = 25.",
+    }
+    if not GEMINI_API_KEY:
+        return fallback
+    context = retrieve_caps_context(grade, subject, f"{subject} quiz question")
+    client = genai.Client(api_key=GEMINI_API_KEY)
+    prompt = (
+        f"Create ONE multiple-choice CAPS mini-game question for Grade {grade} {subject}.\n"
+        f"CAPS context:\n{context}\n"
+        f"Return STRICT JSON only (no markdown fences) with keys: "
+        f'"q" (string), "options" (object with keys "A","B","C","D"), "answer" ("A"|"B"|"C"|"D"), "tip" (short 1-line explanation).'
+    )
+    try:
+        resp = client.models.generate_content(model="gemini-2.5-flash", contents=prompt)
+        raw = (resp.text or "").strip()
+        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.IGNORECASE).strip()
+        parsed = json.loads(raw)
+        if "q" in parsed and "options" in parsed and parsed.get("answer") in ("A", "B", "C", "D"):
+            return parsed
+    except Exception:
+        pass
+    return fallback
+
+
+async def send_whatsapp_text(to_phone: str, text: str) -> None:
+    print(f"[WA OUT -> {to_phone}]: {text}")
+    if not WHATSAPP_TOKEN or not PHONE_NUMBER_ID:
+        return
+    url = f"https://graph.facebook.com/v22.0/{PHONE_NUMBER_ID}/messages"
+    headers = {
+        "Authorization": f"Bearer {WHATSAPP_TOKEN}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "messaging_product": "whatsapp",
+        "to": to_phone,
+        "type": "text",
+        "text": {"body": text[:4000]},
+    }
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        r = await client.post(url, headers=headers, json=payload)
+        if r.status_code >= 400:
+            print("WhatsApp send error:", r.status_code, r.text)
+
+
+async def get_session(phone: str) -> tuple[str, Dict[str, Any]]:
+    rows = await db_execute("SELECT state, data_json FROM sessions WHERE phone = ?", [phone])
+    if not rows:
+        return "IDLE", {}
+    state = rows[0][0] or "IDLE"
+    try:
+        data = json.loads(rows[0][1] or "{}")
+    except Exception:
+        data = {}
+    return state, data
+
+
+async def set_session(phone: str, state: str, data: Optional[Dict[str, Any]] = None) -> None:
+    await db_execute(
+        "INSERT INTO sessions (phone, state, data_json) VALUES (?, ?, ?) "
+        "ON CONFLICT(phone) DO UPDATE SET state = excluded.state, data_json = excluded.data_json",
+        [phone, state, json.dumps(data or {})],
+    )
+
+
+async def clear_session(phone: str) -> None:
+    await db_execute("DELETE FROM sessions WHERE phone = ?", [phone])
+
+
+async def get_top5_leaderboard(grade: int) -> str:
+    rows = await db_execute(
+        "SELECT alias, points FROM students WHERE grade = ? AND active = 1 ORDER BY points DESC LIMIT 5",
+        [grade],
+    )
+    if not rows:
+        return f"🏆 *Phasa AI — Grade {grade} Top 5*\nNo learners on the board yet. Play a subject game to claim #1!"
+    medals = ["🥇", "🥈", "🥉", "4️⃣", "5️⃣"]
+    lines = [f"🏆 *Phasa AI — Grade {grade} Top 5 Leaderboard*"]
+    for idx, (alias, pts) in enumerate(rows[:5]):
+        badge = medals[idx] if idx < len(medals) else f"{idx + 1}."
+        lines.append(f"{badge} *{alias}* — {pts} pts")
+    return "\n".join(lines)
+
+
+async def handle_incoming_message(sender: str, text: str) -> None:
+    await init_db()
+    msg = text.strip()
+    upper = msg.upper()
+    state, sdata = await get_session(sender)
+
+    # Global quick commands
+    if upper in ("HI", "HELLO", "HEY", "MENU", "START", "0"):
+        await clear_session(sender)
+        st_rows = await db_execute(
+            "SELECT phone, parent_phone, alias, grade, points, active FROM students WHERE phone = ?",
+            [sender],
+        )
+        if st_rows and st_rows[0][5] == 1:
+            _, _, alias, grade, pts, _ = st_rows[0]
+            await send_whatsapp_text(
+                sender,
+                f"📚 *Phasa AI* (Grade {grade} | *{alias}* | {pts} pts)\n\n"
+                "1️⃣ *Ask CAPS Tutor* (reply `1` or type your question)\n"
+                "2️⃣ *Play Subject Game* (reply `2` or `GAME`)\n"
+                "3️⃣ *Top 5 Leaderboard* (reply `3` or `TOP5`)",
+            )
+            return
+
+        await send_whatsapp_text(
+            sender,
+            "🎓 *Welcome to Phasa AI* (Official RSA CAPS Tutor)\n\n"
+            "1️⃣ *Register Child (R200/month)* — reply `1`\n"
+            "2️⃣ *View Grade 8 Top 5* — reply `2`\n"
+            "3️⃣ *View Grade 9 Top 5* — reply `3`",
+        )
+        return
+
+    # Parent onboarding state machine (R200/month)
+    if state == "REG_GRADE":
+        if msg not in ("8", "9"):
+            await send_whatsapp_text(sender, "Please reply *8* for Grade 8 or *9* for Grade 9.")
+            return
+        sdata["grade"] = int(msg)
+        await set_session(sender, "REG_CHILD_PHONE", sdata)
+        await send_whatsapp_text(
+            sender,
+            f"Great, Grade *{msg}* selected.\nEnter your child's *WhatsApp number* (e.g. `0821234567` or `27821234567`):",
+        )
+        return
+
+    if state == "REG_CHILD_PHONE":
+        child_phone = normalize_za_phone(msg)
+        if not child_phone:
+            await send_whatsapp_text(
+                sender,
+                "That number doesn't look like a valid SA mobile number. Please enter a 10-digit `06/07/08...` or `27...` number:",
+            )
+            return
+        sdata["child_phone"] = child_phone
+        await set_session(sender, "REG_ALIAS", sdata)
+        await send_whatsapp_text(
+            sender,
+            "Choose a *Leaderboard Nickname* for your child (shown on the Top 5 board, e.g. `SharpStar08`):",
+        )
+        return
+
+    if state == "REG_ALIAS":
+        alias = re.sub(r"[^A-Za-z0-9_ -]", "", msg).strip()[:20] or "Learner"
+        sdata["alias"] = alias
+        grade = sdata["grade"]
+        child_phone = sdata["child_phone"]
+        await set_session(sender, "REG_PAYMENT", sdata)
+
+        await db_execute(
+            "INSERT INTO parents (phone, child_phone, grade, alias, status, amount_zar) VALUES (?, ?, ?, ?, 'PENDING', 200) "
+            "ON CONFLICT(phone) DO UPDATE SET child_phone=excluded.child_phone, grade=excluded.grade, alias=excluded.alias, status='PENDING'",
+            [sender, child_phone, grade, alias],
+        )
+
+        await send_whatsapp_text(
+            sender,
+            f"💳 *Phasa AI Subscription — R200.00 / month*\n"
+            f"Child: *{alias}* (Grade {grade}, `{child_phone}`)\n\n"
+            "For testing, reply *PAID200* to simulate R200 payment confirmation and activate your child's account immediately.",
+        )
+        return
+
+    if state == "REG_PAYMENT":
+        if upper != "PAID200":
+            await send_whatsapp_text(
+                sender,
+                "Payment still pending. Reply *PAID200* during testing to confirm R200/pm and activate.",
+            )
+            return
+        grade = sdata["grade"]
+        child_phone = sdata["child_phone"]
+        alias = sdata["alias"]
+        await db_execute("UPDATE parents SET status = 'ACTIVE' WHERE phone = ?", [sender])
+        await db_execute(
+            "INSERT INTO students (phone, parent_phone, alias, grade, points, active) VALUES (?, ?, ?, ?, 0, 1) "
+            "ON CONFLICT(phone) DO UPDATE SET parent_phone=excluded.parent_phone, alias=excluded.alias, grade=excluded.grade, active=1",
+            [child_phone, sender, alias, grade],
+        )
+        await clear_session(sender)
+        await send_whatsapp_text(
+            sender,
+            f"✅ *R200/month Confirmed!* *{alias}* (Grade {grade}) is now active on Phasa AI.",
+        )
+        await send_whatsapp_text(
+            child_phone,
+            f"🎉 Hi *{alias}*! Your parent activated *Phasa AI* for *Grade {grade}*.\n"
+            "Send *HI* to ask CAPS questions, play subject mini-games, and climb the *Top 5* leaderboard!",
+        )
+        return
+
+    # Student game answer state
+    if state == "IN_GAME":
+        choice = upper[:1]
+        correct = sdata.get("answer", "B")
+        tip = sdata.get("tip", "")
+        grade = sdata.get("grade", 8)
+        await clear_session(sender)
+        if choice == correct:
+            await db_execute("UPDATE students SET points = points + 10 WHERE phone = ?", [sender])
+            board = await get_top5_leaderboard(grade)
+            await send_whatsapp_text(sender, f"🔥 *Correct! +10 pts*\n{tip}\n\n{board}")
+        else:
+            await send_whatsapp_text(
+                sender,
+                f"❌ Not quite—the answer was *{correct}*.\n{tip}\n\nSend *GAME* to try another round or *HI* for the menu.",
+            )
+        return
+
+    # Student subject picker for Q&A or Game
+    if state in ("PICK_QA_SUBJECT", "PICK_GAME_SUBJECT"):
+        idx = int(msg) - 1 if msg.isdigit() else -1
+        if 0 <= idx < len(SUBJECTS):
+            subj = SUBJECTS[idx]
+            grade = sdata.get("grade", 8)
+            if state == "PICK_QA_SUBJECT":
+                await set_session(sender, "ASK_CAPS_Q", {"grade": grade, "subject": subj})
+                await send_whatsapp_text(
+                    sender,
+                    f"📖 Grade {grade} *{subj}* selected. Type your CAPS question now:",
+                )
+            else:
+                q_obj = generate_game_question(grade, subj)
+                opts_text = "\n".join(f"*{k}.* {v}" for k, v in q_obj.get("options", {}).items())
+                await set_session(
+                    sender,
+                    "IN_GAME",
+                    {
+                        "grade": grade,
+                        "subject": subj,
+                        "answer": q_obj.get("answer", "B"),
+                        "tip": q_obj.get("tip", ""),
+                    },
+                )
+                await send_whatsapp_text(
+                    sender,
+                    f"🎮 *Grade {grade} {subj} Mini-Game* (+10 pts)\n\n{q_obj['q']}\n\n{opts_text}\n\nReply *A*, *B*, *C*, or *D*.",
+                )
+            return
+        await send_whatsapp_text(sender, "Please reply with a number from *1* to *8* to pick a subject.")
+        return
+
+    if state == "ASK_CAPS_Q":
+        grade = sdata.get("grade", 8)
+        subj = sdata.get("subject", "Mathematics")
+        await clear_session(sender)
+        answer = ask_caps_ai(grade, subj, msg)
+        await send_whatsapp_text(sender, f"📘 *Gr {grade} {subj}:*\n\n{answer}\n\nSend *HI* for menu or ask another question.")
+        return
+
+    # Top-level menu triggers
+    st_rows = await db_execute(
+        "SELECT phone, parent_phone, alias, grade, points, active FROM students WHERE phone = ?",
+        [sender],
+    )
+    if st_rows and st_rows[0][5] == 1:
+        _, _, _, grade, _, _ = st_rows[0]
+        subj_list = "\n".join(f"{i + 1}. {s}" for i, s in enumerate(SUBJECTS))
+        if msg == "1":
+            await set_session(sender, "PICK_QA_SUBJECT", {"grade": grade})
+            await send_whatsapp_text(sender, f"Choose a subject for *Grade {grade}*:\n{subj_list}")
+            return
+        if msg == "2" or upper == "GAME":
+            await set_session(sender, "PICK_GAME_SUBJECT", {"grade": grade})
+            await send_whatsapp_text(sender, f"Pick a subject game for *Grade {grade}*:\n{subj_list}")
+            return
+        if msg == "3" or upper in ("TOP5", "LEADERBOARD"):
+            await send_whatsapp_text(sender, await get_top5_leaderboard(grade))
+            return
+
+        # Direct question shortcut for active learners
+        answer = ask_caps_ai(grade, "Mathematics", msg)
+        await send_whatsapp_text(sender, f"📘 *Gr {grade} CAPS Tutor:*\n\n{answer}\n\nSend *HI* for menu.")
+        return
+
+    # Unregistered / Parent menu triggers
+    if msg == "1" or "REGISTER" in upper:
+        await set_session(sender, "REG_GRADE", {})
+        await send_whatsapp_text(
+            sender,
+            "📝 *Phasa AI Parent Registration (R200/month)*\nWhich grade is your child in? Reply *8* or *9*:",
+        )
+        return
+    if msg == "2" or upper == "TOP5 8":
+        await send_whatsapp_text(sender, await get_top5_leaderboard(8))
+        return
+    if msg == "3" or upper == "TOP5 9":
+        await send_whatsapp_text(sender, await get_top5_leaderboard(9))
+        return
+
+    await send_whatsapp_text(
+        sender,
+        "Send *HI* to view the Phasa AI menu or reply *1* to register a Grade 8/9 learner (R200/month).",
+    )
+
 
 @app.get("/")
 @app.get("/health")
 def health_check():
     return {"status": "online", "service": "Phasa AI CAPS Tutor"}
 
+
 @app.get("/webhook")
 def verify_webhook(request: Request):
     mode = request.query_params.get("hub.mode")
     token = request.query_params.get("hub.verify_token")
     challenge = request.query_params.get("hub.challenge")
-
     if mode == "subscribe" and token == VERIFY_TOKEN:
         return Response(content=challenge, media_type="text/plain")
     raise HTTPException(status_code=403, detail="Verification token mismatch")
 
+
 @app.post("/webhook")
 async def receive_message(request: Request):
     data = await request.json()
-    print("Incoming WhatsApp payload:", data)
+    for entry in data.get("entry", []):
+        for change in entry.get("changes", []):
+            value = change.get("value", {})
+            for message in value.get("messages", []):
+                if message.get("type") == "text":
+                    sender = message.get("from", "")
+                    body = message.get("text", {}).get("body", "")
+                    if sender and body:
+                        await handle_incoming_message(sender, body)
     return {"status": "received"}
