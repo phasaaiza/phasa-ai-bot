@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import HTMLResponse
 from google import genai
 
 app = FastAPI(title="Phasa AI CAPS Tutor")
@@ -577,6 +578,25 @@ def health_check():
         "test_grade": TEST_GRADE,
         "notes_loaded": len(CAPS_NOTES),
     }
+
+
+@app.get("/privacy", response_class=HTMLResponse)
+def privacy_policy():
+    return """
+    <!DOCTYPE html>
+    <html lang="en">
+      <head>
+        <meta charset="UTF-8" />
+        <title>Phasa AI Privacy Policy</title>
+      </head>
+      <body>
+        <h1>Phasa AI Privacy Policy</h1>
+        <p>Phasa AI is a South African CAPS curriculum study assistant operating via WhatsApp.</p>
+        <p>Messages and learning activity are processed to deliver CAPS study explanations, mini-games, and leaderboard scores. We do not sell personal data to third parties.</p>
+        <p>Contact: tsepo111@gmail.com</p>
+      </body>
+    </html>
+    """
 
 
 @app.get("/webhook")
