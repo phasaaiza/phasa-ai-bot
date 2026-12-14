@@ -14,6 +14,7 @@ app = FastAPI(title="Phasa AI CAPS Tutor")
 VERIFY_TOKEN = os.getenv("VERIFY_TOKEN", "phasa_verify_2026")
 WHATSAPP_TOKEN = os.getenv("WHATSAPP_TOKEN", "")
 PHONE_NUMBER_ID = os.getenv("PHONE_NUMBER_ID", "")
+WHATSAPP_API_VERSION = os.getenv("WHATSAPP_API_VERSION", "v22.0")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 TURSO_DATABASE_URL = os.getenv("TURSO_DATABASE_URL", "")
@@ -150,21 +151,49 @@ def _mem_execute(sql: str, params: List[Any]) -> List[List[Any]]:
     s = " ".join(sql.strip().split()).lower()
     if s.startswith("create table") or s.startswith("create index"):
         return []
-    if "from sessions where phone =" in s:
+
+    # Sessions
+    if "from sessions where phone =" in s and params:
         rec = MEM_DB["sessions"].get(params[0])
         return [[rec["state"], rec["data_json"]]] if rec else []
-    if "insert into sessions" in s:
+    if "insert into sessions" in s and len(params) >= 3:
         MEM_DB["sessions"][params[0]] = {"state": params[1], "data_json": params[2]}
         return []
-    if "delete from sessions where phone =" in s:
+    if "delete from sessions where phone =" in s and params:
         MEM_DB["sessions"].pop(params[0], None)
         return []
-    if "from students where phone =" in s:
+
+    # Parents
+    if "insert into parents" in s and len(params) >= 4:
+        MEM_DB["parents"][params[0]] = {
+            "phone": params[0],
+            "child_phone": params[1],
+            "grade": int(params[2]),
+            "alias": params[3],
+            "status": "PENDING",
+            "amount_zar": 200,
+        }
+        return []
+    if "update parents set status =" in s and len(params) >= 2:
+        parent_phone = params[-1]
+        status_match = re.search(r"set status\s*=\s*'([^']+)'", s)
+        new_status = status_match.group(1).upper() if status_match else "ACTIVE"
+        if parent_phone in MEM_DB["parents"]:
+            MEM_DB["parents"][parent_phone]["status"] = new_status
+        return []
+    if "from parents where phone =" in s and params:
+        rec = MEM_DB["parents"].get(params[0])
+        if rec:
+            return [[rec["phone"], rec["child_phone"], rec["grade"], rec["alias"], rec["status"], rec["amount_zar"]]]
+        return []
+
+    # Students
+    if "from students where phone =" in s and params:
         st = MEM_DB["students"].get(params[0])
         if st:
             return [[st["phone"], st["parent_phone"], st["alias"], st["grade"], st["points"], st["active"]]]
         return []
-    if "insert into students" in s:
+    if "insert into students" in s and len(params) >= 6:
         MEM_DB["students"][params[0]] = {
             "phone": params[0],
             "parent_phone": params[1],
@@ -174,12 +203,12 @@ def _mem_execute(sql: str, params: List[Any]) -> List[List[Any]]:
             "active": int(params[5]),
         }
         return []
-    if "update students set points = points +" in s:
+    if "update students set points = points +" in s and len(params) >= 2:
         pts_add, phone = int(params[0]), params[1]
         if phone in MEM_DB["students"]:
             MEM_DB["students"][phone]["points"] += pts_add
         return []
-    if "from students where grade =" in s and "limit 5" in s:
+    if "from students where grade =" in s and "limit 5" in s and params:
         grade = int(params[0])
         matching = [
             [v["alias"], v["points"]]
@@ -188,6 +217,7 @@ def _mem_execute(sql: str, params: List[Any]) -> List[List[Any]]:
         ]
         matching.sort(key=lambda x: x[1], reverse=True)
         return matching[:5]
+
     return []
 
 
@@ -228,7 +258,7 @@ async def init_db() -> None:
 
 
 def normalize_za_phone(raw: str) -> Optional[str]:
-    digits = re.sub(r"\D", "", raw)
+    digits = re.sub(r"\D", "", raw or "")
     if digits.startswith("0") and len(digits) == 10:
         return "27" + digits[1:]
     if digits.startswith("27") and len(digits) == 11:
@@ -237,7 +267,7 @@ def normalize_za_phone(raw: str) -> Optional[str]:
 
 
 def retrieve_caps_context(grade: int, subject: str, question: str) -> str:
-    q_words = set(re.findall(r"[a-z0-9]+", question.lower()))
+    q_words = set(re.findall(r"[a-z0-9]+", (question or "").lower()))
     scored = []
     for chunk in CAPS_NOTES:
         if chunk["grade"] != str(grade):
@@ -315,19 +345,24 @@ def generate_game_question(grade: int, subject: str) -> Dict[str, Any]:
 
 
 async def send_whatsapp_text(to_phone: str, text: str) -> None:
-    print(f"[WA OUT -> {to_phone}]: {text}")
+    clean_to = re.sub(r"\D", "", to_phone or "")
+    if not clean_to:
+        print(f"[WA SKIP] Invalid recipient phone: {to_phone!r}")
+        return
+    print(f"[WA OUT -> {clean_to}]: {text}")
     if not WHATSAPP_TOKEN or not PHONE_NUMBER_ID:
         return
-    url = f"https://graph.facebook.com/v22.0/{PHONE_NUMBER_ID}/messages"
+    url = f"https://graph.facebook.com/{WHATSAPP_API_VERSION}/{PHONE_NUMBER_ID}/messages"
     headers = {
         "Authorization": f"Bearer {WHATSAPP_TOKEN}",
         "Content-Type": "application/json",
     }
     payload = {
         "messaging_product": "whatsapp",
-        "to": to_phone,
+        "recipient_type": "individual",
+        "to": clean_to,
         "type": "text",
-        "text": {"body": text[:4000]},
+        "text": {"preview_url": False, "body": text[:4000]},
     }
     async with httpx.AsyncClient(timeout=15.0) as client:
         r = await client.post(url, headers=headers, json=payload)
@@ -343,6 +378,8 @@ async def get_session(phone: str) -> tuple[str, Dict[str, Any]]:
     state = rows[0][0] or "IDLE"
     try:
         data = json.loads(rows[0][1] or "{}")
+        if not isinstance(data, dict):
+            data = {}
     except Exception:
         data = {}
     return state, data
@@ -377,7 +414,7 @@ async def get_top5_leaderboard(grade: int = TEST_GRADE) -> str:
 
 async def handle_incoming_message(sender: str, text: str) -> None:
     await init_db()
-    msg = text.strip()
+    msg = (text or "").strip()
     upper = msg.upper()
     state, sdata = await get_session(sender)
 
@@ -424,10 +461,18 @@ async def handle_incoming_message(sender: str, text: str) -> None:
         return
 
     if state == "REG_ALIAS":
+        child_phone = normalize_za_phone(str(sdata.get("child_phone", "")))
+        if not child_phone:
+            await set_session(sender, "REG_CHILD_PHONE", {"grade": TEST_GRADE})
+            await send_whatsapp_text(
+                sender,
+                "Let's start with your child's *WhatsApp number* (e.g. `0821234567` or `27821234567`):",
+            )
+            return
+
         alias = re.sub(r"[^A-Za-z0-9_ -]", "", msg).strip()[:20] or "Learner"
         sdata["alias"] = alias
         grade = TEST_GRADE
-        child_phone = sdata["child_phone"]
         await set_session(sender, "REG_PAYMENT", sdata)
 
         await db_execute(
@@ -451,9 +496,25 @@ async def handle_incoming_message(sender: str, text: str) -> None:
                 "Payment still pending. Reply *PAID200* during testing to confirm R200/pm and activate.",
             )
             return
-        grade = TEST_GRADE
-        child_phone = sdata["child_phone"]
-        alias = sdata["alias"]
+
+        parent_rows = await db_execute(
+            "SELECT phone, child_phone, grade, alias, status, amount_zar FROM parents WHERE phone = ?",
+            [sender],
+        )
+        saved_parent = parent_rows[0] if parent_rows else None
+
+        grade = int(sdata.get("grade") or (saved_parent[2] if saved_parent and saved_parent[2] else TEST_GRADE))
+        child_phone = normalize_za_phone(str(sdata.get("child_phone") or (saved_parent[1] if saved_parent else "")))
+        alias = (str(sdata.get("alias") or (saved_parent[3] if saved_parent else "") or "Learner")).strip()[:20]
+
+        if not child_phone:
+            await clear_session(sender)
+            await send_whatsapp_text(
+                sender,
+                "I couldn't find the child's phone number for this registration. Reply *1* to register again.",
+            )
+            return
+
         await db_execute("UPDATE parents SET status = 'ACTIVE' WHERE phone = ?", [sender])
         await db_execute(
             "INSERT INTO students (phone, parent_phone, alias, grade, points, active) VALUES (?, ?, ?, ?, 0, 1) "
@@ -612,7 +673,15 @@ def verify_webhook(request: Request):
 
 @app.post("/webhook")
 async def receive_message(request: Request):
-    data = await request.json()
+    try:
+        data = await request.json()
+    except Exception as exc:
+        print("[WEBHOOK JSON ERROR]:", repr(exc))
+        return {"status": "ignored"}
+
+    if not isinstance(data, dict):
+        return {"status": "ignored"}
+
     for entry in data.get("entry", []):
         for change in entry.get("changes", []):
             value = change.get("value", {})
@@ -620,9 +689,16 @@ async def receive_message(request: Request):
                 if status.get("status") == "failed" or status.get("errors"):
                     print(f"[WA DELIVERY FAILED]: {status}")
             for message in value.get("messages", []):
+                sender = message.get("from", "")
+                if not sender:
+                    continue
                 if message.get("type") == "text":
-                    sender = message.get("from", "")
                     body = message.get("text", {}).get("body", "")
-                    if sender and body:
+                    if body:
                         await handle_incoming_message(sender, body)
+                else:
+                    await send_whatsapp_text(
+                        sender,
+                        "Send a text message or reply *HI* to open the *Phasa AI* menu.",
+                    )
     return {"status": "received"}
