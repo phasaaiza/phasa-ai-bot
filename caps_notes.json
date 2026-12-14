@@ -1,0 +1,26 @@
+[
+  {
+    "grade": "8",
+    "subject": "Mathematics",
+    "topic": "Exponents and Algebraic Expressions",
+    "content": "Paste CAPS Grade 8 Mathematics learner book text here (e.g., laws of exponents, like terms, simplifying expressions)."
+  },
+  {
+    "grade": "9",
+    "subject": "Mathematics",
+    "topic": "Algebraic Equations, Products and Factorisation",
+    "content": "Paste CAPS Grade 9 Mathematics learner book text here (e.g., factorising trinomials, difference of two squares, solving equations)."
+  },
+  {
+    "grade": "8",
+    "subject": "Natural Sciences",
+    "topic": "Matter and Materials, Energy and Change",
+    "content": "Paste CAPS Grade 8 Natural Sciences learner book text here (e.g., particle model of matter, atoms, elements, electrical circuits)."
+  },
+  {
+    "grade": "9",
+    "subject": "Natural Sciences",
+    "topic": "Life and Living, Matter and Materials",
+    "content": "Paste CAPS Grade 9 Natural Sciences learner book text here (e.g., cells and systems, chemical reactions, forces and electricity)."
+  }
+]
