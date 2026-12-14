@@ -1,8 +1,7 @@
-Python
 import os
 from fastapi import FastAPI, Request, Response, HTTPException
 
-app = FastAPI(title="Phasa AI WhatsApp Tutor")
+app = FastAPI(title="Phasa AI CAPS Tutor")
 
 VERIFY_TOKEN = os.getenv("VERIFY_TOKEN", "phasa_verify_2026")
 
