@@ -17,6 +17,7 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 TURSO_DATABASE_URL = os.getenv("TURSO_DATABASE_URL", "")
 TURSO_AUTH_TOKEN = os.getenv("TURSO_AUTH_TOKEN", "")
 
+TEST_GRADE = 8
 SUBJECTS = [
     "Mathematics",
     "Natural Sciences",
@@ -26,37 +27,25 @@ DEFAULT_CAPS_NOTES: List[Dict[str, str]] = [
     {
         "grade": "8",
         "subject": "Mathematics",
-        "topic": "Exponents and Algebraic Expressions",
-        "content": "CAPS Gr 8 Maths: Product rule a^m * a^n = a^(m+n); quotient rule a^m / a^n = a^(m-n) (a != 0); power of a power (a^m)^n = a^(m*n). Algebraic expressions combine variables, constants, and coefficients.",
-    },
-    {
-        "grade": "9",
-        "subject": "Mathematics",
-        "topic": "Products, Factorisation and Equations",
-        "content": "CAPS Gr 9 Maths: Difference of two squares a^2 - b^2 = (a - b)(a + b); quadratic trinomials x^2 + bx + c; linear equations.",
+        "topic": "Chapter 1: Whole Numbers",
+        "content": "CAPS Grade 8 Mathematics (Sasol Inzalo / Ukuqonda, Term 1, Chapter 1: Whole Numbers). Commutative, associative, and distributive properties; estimation, rounding off, and compensating; column addition/subtraction, multiplication, and long division; prime and composite numbers; prime factorisation, LCM, and HCF; rate and ratio.",
     },
     {
         "grade": "8",
         "subject": "Natural Sciences",
-        "topic": "Matter and Materials, Energy and Change",
-        "content": "CAPS Gr 8 NS: Particle model of matter (solids, liquids, gases), atoms, elements, compounds, electrical circuits and energy transfer.",
-    },
-    {
-        "grade": "9",
-        "subject": "Natural Sciences",
-        "topic": "Life and Living, Matter and Materials",
-        "content": "CAPS Gr 9 NS: Plant and animal cells, human biological systems, chemical reactions, conservation of mass, forces and electricity.",
+        "topic": "Life and Living — Unit 1: Photosynthesis and Respiration",
+        "content": "CAPS Grade 8 Natural Sciences (Sasol Inzalo / Siyavula, Unit 1: Photosynthesis and respiration). Photosynthesis uses light energy, carbon dioxide, and water (with chlorophyll) to produce glucose and oxygen; glucose is stored as starch (iodine test turns blue-black) and cellulose. Respiration breaks down glucose with oxygen to release energy, producing carbon dioxide (limewater turns milky) and water.",
     },
 ]
 
 PHASA_PERSONALITY = (
-    "You are Phasa AI, a sharp, warm, encouraging South African CAPS tutor for Grade 8 and Grade 9 learners.\n"
+    "You are Phasa AI, a sharp, warm, encouraging South African CAPS tutor for Grade 8 learners.\n"
     "Personality & style:\n"
     "- Sound like a supportive, smart coach or big sibling helping a learner build real confidence for tests and exams.\n"
     "- Keep WhatsApp answers clear, structured, and easy to read on a mobile screen using short lines or bullets.\n"
     "- Guide step by step rather than dumping walls of text, and celebrate good effort and streaks.\n"
-    "- Stay strictly grounded in official South African CAPS Mathematics and Natural Sciences for Grades 8 and 9.\n"
-    "- If a topic falls outside Grade 8/9 CAPS or is missing from the provided textbook notes, say so clearly and stick to CAPS."
+    "- Stay strictly grounded in official South African CAPS Grade 8 Mathematics and Natural Sciences.\n"
+    "- If a topic is not covered in the provided textbook notes, say so clearly and stick to CAPS Grade 8."
 )
 
 MEM_DB: Dict[str, Any] = {
@@ -77,7 +66,7 @@ def load_caps_notes() -> List[Dict[str, str]]:
                     if isinstance(item, dict) and item.get("content"):
                         cleaned.append(
                             {
-                                "grade": str(item.get("grade", "8")).strip(),
+                                "grade": str(item.get("grade", str(TEST_GRADE))).strip(),
                                 "subject": str(item.get("subject", "Mathematics")).strip(),
                                 "topic": str(item.get("topic", "CAPS Textbook")).strip(),
                                 "content": str(item.get("content", "")).strip(),
@@ -286,10 +275,15 @@ def ask_caps_ai(grade: int, subject: str, question: str) -> str:
 
 def generate_game_question(grade: int, subject: str) -> Dict[str, Any]:
     fallback = {
-        "q": f"Grade {grade} {subject} Quick Check: What is 3^2 + 4^2?",
-        "options": {"A": "12", "B": "25", "C": "49", "D": "14"},
+        "q": f"Grade {grade} {subject} Quick Check: Which property says 25 x 24 = (25 x 4) x 6?",
+        "options": {
+            "A": "Commutative",
+            "B": "Associative",
+            "C": "Distributive",
+            "D": "Additive identity",
+        },
         "answer": "B",
-        "tip": "3^2 = 9 and 4^2 = 16; 9 + 16 = 25.",
+        "tip": "Grouping factors differently in multiplication is the associative property.",
     }
     if not GEMINI_API_KEY:
         return fallback
@@ -359,7 +353,7 @@ async def clear_session(phone: str) -> None:
     await db_execute("DELETE FROM sessions WHERE phone = ?", [phone])
 
 
-async def get_top5_leaderboard(grade: int) -> str:
+async def get_top5_leaderboard(grade: int = TEST_GRADE) -> str:
     rows = await db_execute(
         "SELECT alias, points FROM students WHERE grade = ? AND active = 1 ORDER BY points DESC LIMIT 5",
         [grade],
@@ -391,30 +385,17 @@ async def handle_incoming_message(sender: str, text: str) -> None:
             await send_whatsapp_text(
                 sender,
                 f"⚡ *Phasa AI* (Grade {grade} | *{alias}* | {pts} pts)\n\n"
-                "1️⃣ *Ask CAPS Tutor* (Maths or Natural Sciences)\n"
-                "2️⃣ *Play Subject Game* (Maths or Natural Sciences)\n"
-                "3️⃣ *Top 5 Leaderboard*",
+                "1️⃣ *Ask CAPS Tutor* (Mathematics or Natural Sciences)\n"
+                "2️⃣ *Play Subject Game* (Mathematics or Natural Sciences)\n"
+                "3️⃣ *Grade 8 Top 5 Leaderboard*",
             )
             return
 
         await send_whatsapp_text(
             sender,
-            "🎓 *Welcome to Phasa AI* (RSA CAPS Tutor — Maths & Natural Sciences)\n\n"
-            "1️⃣ *Register Child (R200/month)* — reply `1`\n"
-            "2️⃣ *View Grade 8 Top 5* — reply `2`\n"
-            "3️⃣ *View Grade 9 Top 5* — reply `3`",
-        )
-        return
-
-    if state == "REG_GRADE":
-        if msg not in ("8", "9"):
-            await send_whatsapp_text(sender, "Please reply *8* for Grade 8 or *9* for Grade 9.")
-            return
-        sdata["grade"] = int(msg)
-        await set_session(sender, "REG_CHILD_PHONE", sdata)
-        await send_whatsapp_text(
-            sender,
-            f"Nice, Grade *{msg}* selected.\nEnter your child's *WhatsApp number* (e.g. `0821234567` or `27821234567`):",
+            "🎓 *Welcome to Phasa AI* (Grade 8 CAPS Test — Maths & Natural Sciences)\n\n"
+            "1️⃣ *Register Child for Grade 8 (R200/month)* — reply `1`\n"
+            "2️⃣ *View Grade 8 Top 5* — reply `2`",
         )
         return
 
@@ -426,18 +407,19 @@ async def handle_incoming_message(sender: str, text: str) -> None:
                 "That doesn't look like a valid SA mobile number. Enter a 10-digit `06/07/08...` or `27...` number:",
             )
             return
+        sdata["grade"] = TEST_GRADE
         sdata["child_phone"] = child_phone
         await set_session(sender, "REG_ALIAS", sdata)
         await send_whatsapp_text(
             sender,
-            "Pick a *Leaderboard Nickname* for your child (shown on the Top 5 board, e.g. `SharpStar08`):",
+            "Pick a *Leaderboard Nickname* for your Grade 8 child (shown on the Top 5 board, e.g. `SharpStar08`):",
         )
         return
 
     if state == "REG_ALIAS":
         alias = re.sub(r"[^A-Za-z0-9_ -]", "", msg).strip()[:20] or "Learner"
         sdata["alias"] = alias
-        grade = sdata["grade"]
+        grade = TEST_GRADE
         child_phone = sdata["child_phone"]
         await set_session(sender, "REG_PAYMENT", sdata)
 
@@ -451,7 +433,7 @@ async def handle_incoming_message(sender: str, text: str) -> None:
             sender,
             f"💳 *Phasa AI Subscription — R200.00 / month*\n"
             f"Child: *{alias}* (Grade {grade}, `{child_phone}`)\n\n"
-            "For testing, reply *PAID200* to confirm R200 payment and activate your child's account.",
+            "For testing, reply *PAID200* to confirm R200 payment and activate your child's Grade 8 account.",
         )
         return
 
@@ -462,7 +444,7 @@ async def handle_incoming_message(sender: str, text: str) -> None:
                 "Payment still pending. Reply *PAID200* during testing to confirm R200/pm and activate.",
             )
             return
-        grade = sdata["grade"]
+        grade = TEST_GRADE
         child_phone = sdata["child_phone"]
         alias = sdata["alias"]
         await db_execute("UPDATE parents SET status = 'ACTIVE' WHERE phone = ?", [sender])
@@ -479,7 +461,7 @@ async def handle_incoming_message(sender: str, text: str) -> None:
         await send_whatsapp_text(
             child_phone,
             f"🎉 Let's go, *{alias}*! Your parent activated *Phasa AI* for *Grade {grade}*.\n"
-            "Send *HI* to ask CAPS questions in *Mathematics* or *Natural Sciences*, play a game, and chase the *Top 5*!",
+            "Send *HI* to ask CAPS questions in *Mathematics* or *Natural Sciences*, play a game, and chase the *Grade 8 Top 5*!",
         )
         return
 
@@ -487,7 +469,7 @@ async def handle_incoming_message(sender: str, text: str) -> None:
         choice = upper[:1]
         correct = sdata.get("answer", "B")
         tip = sdata.get("tip", "")
-        grade = sdata.get("grade", 8)
+        grade = TEST_GRADE
         await clear_session(sender)
         if choice == correct:
             await db_execute("UPDATE students SET points = points + 10 WHERE phone = ?", [sender])
@@ -504,7 +486,7 @@ async def handle_incoming_message(sender: str, text: str) -> None:
         idx = int(msg) - 1 if msg.isdigit() else -1
         if 0 <= idx < len(SUBJECTS):
             subj = SUBJECTS[idx]
-            grade = sdata.get("grade", 8)
+            grade = TEST_GRADE
             if state == "PICK_QA_SUBJECT":
                 await set_session(sender, "ASK_CAPS_Q", {"grade": grade, "subject": subj})
                 await send_whatsapp_text(
@@ -533,7 +515,7 @@ async def handle_incoming_message(sender: str, text: str) -> None:
         return
 
     if state == "ASK_CAPS_Q":
-        grade = sdata.get("grade", 8)
+        grade = TEST_GRADE
         subj = sdata.get("subject", "Mathematics")
         await clear_session(sender)
         answer = ask_caps_ai(grade, subj, msg)
@@ -545,7 +527,7 @@ async def handle_incoming_message(sender: str, text: str) -> None:
         [sender],
     )
     if st_rows and st_rows[0][5] == 1:
-        _, _, _, grade, _, _ = st_rows[0]
+        grade = TEST_GRADE
         subj_list = "\n".join(f"{i + 1}. {s}" for i, s in enumerate(SUBJECTS))
         if msg == "1":
             await set_session(sender, "PICK_QA_SUBJECT", {"grade": grade})
@@ -564,29 +546,32 @@ async def handle_incoming_message(sender: str, text: str) -> None:
         return
 
     if msg == "1" or "REGISTER" in upper:
-        await set_session(sender, "REG_GRADE", {})
+        await set_session(sender, "REG_CHILD_PHONE", {"grade": TEST_GRADE})
         await send_whatsapp_text(
             sender,
-            "📝 *Phasa AI Parent Registration (R200/month)*\nWhich grade is your child in? Reply *8* or *9*:",
+            f"📝 *Phasa AI Grade {TEST_GRADE} Registration (R200/month)*\n"
+            "Enter your child's *WhatsApp number* (e.g. `0821234567` or `27821234567`):",
         )
         return
-    if msg == "2" or upper == "TOP5 8":
-        await send_whatsapp_text(sender, await get_top5_leaderboard(8))
-        return
-    if msg == "3" or upper == "TOP5 9":
-        await send_whatsapp_text(sender, await get_top5_leaderboard(9))
+    if msg == "2" or upper in ("TOP5", "TOP5 8", "LEADERBOARD"):
+        await send_whatsapp_text(sender, await get_top5_leaderboard(TEST_GRADE))
         return
 
     await send_whatsapp_text(
         sender,
-        "Send *HI* to open the *Phasa AI* menu or reply *1* to register a Grade 8/9 learner (R200/month).",
+        f"Send *HI* to open the *Phasa AI* menu or reply *1* to register a Grade {TEST_GRADE} learner (R200/month).",
     )
 
 
 @app.get("/")
 @app.get("/health")
 def health_check():
-    return {"status": "online", "service": "Phasa AI CAPS Tutor", "notes_loaded": len(CAPS_NOTES)}
+    return {
+        "status": "online",
+        "service": "Phasa AI CAPS Tutor",
+        "test_grade": TEST_GRADE,
+        "notes_loaded": len(CAPS_NOTES),
+    }
 
 
 @app.get("/webhook")
