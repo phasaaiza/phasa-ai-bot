@@ -259,18 +259,22 @@ def ask_caps_ai(grade: int, subject: str, question: str) -> str:
     if not GEMINI_API_KEY:
         return "AI key not configured yet. Please set GEMINI_API_KEY in Render."
     context = retrieve_caps_context(grade, subject, question)
-    client = genai.Client(api_key=GEMINI_API_KEY)
     prompt = (
         f"{PHASA_PERSONALITY}\n\n"
         f"Active learner level: Grade {grade} | Subject: {subject}\n"
         f"CAPS TEXTBOOK EXCERPTS:\n{context}\n\n"
         f"Learner message: {question}"
     )
-    resp = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=prompt,
-    )
-    return (resp.text or "I could not generate an answer right now. Try again.").strip()
+    try:
+        client = genai.Client(api_key=GEMINI_API_KEY)
+        resp = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=prompt,
+        )
+        return (resp.text or "I could not generate an answer right now. Try again.").strip()
+    except Exception as exc:
+        print("Gemini error:", repr(exc))
+        return "I hit a quick snag connecting to the study engine. Please try your question again in a moment."
 
 
 def generate_game_question(grade: int, subject: str) -> Dict[str, Any]:
@@ -288,7 +292,6 @@ def generate_game_question(grade: int, subject: str) -> Dict[str, Any]:
     if not GEMINI_API_KEY:
         return fallback
     context = retrieve_caps_context(grade, subject, f"{subject} CAPS quiz question")
-    client = genai.Client(api_key=GEMINI_API_KEY)
     prompt = (
         f"{PHASA_PERSONALITY}\n\n"
         f"Create ONE fun, CAPS-aligned multiple-choice mini-game question for Grade {grade} {subject}.\n"
@@ -297,14 +300,15 @@ def generate_game_question(grade: int, subject: str) -> Dict[str, Any]:
         f'"q" (string), "options" (object with keys "A","B","C","D"), "answer" ("A"|"B"|"C"|"D"), "tip" (short 1-line explanation).'
     )
     try:
+        client = genai.Client(api_key=GEMINI_API_KEY)
         resp = client.models.generate_content(model="gemini-2.5-flash", contents=prompt)
         raw = (resp.text or "").strip()
         raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.IGNORECASE).strip()
         parsed = json.loads(raw)
         if "q" in parsed and "options" in parsed and parsed.get("answer") in ("A", "B", "C", "D"):
             return parsed
-    except Exception:
-        pass
+    except Exception as exc:
+        print("Game question error:", repr(exc))
     return fallback
 
 
