@@ -14,6 +14,7 @@ VERIFY_TOKEN = os.getenv("VERIFY_TOKEN", "phasa_verify_2026")
 WHATSAPP_TOKEN = os.getenv("WHATSAPP_TOKEN", "")
 PHONE_NUMBER_ID = os.getenv("PHONE_NUMBER_ID", "")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 TURSO_DATABASE_URL = os.getenv("TURSO_DATABASE_URL", "")
 TURSO_AUTH_TOKEN = os.getenv("TURSO_AUTH_TOKEN", "")
 
@@ -268,7 +269,7 @@ def ask_caps_ai(grade: int, subject: str, question: str) -> str:
     try:
         client = genai.Client(api_key=GEMINI_API_KEY)
         resp = client.models.generate_content(
-            model="gemini-2.5-flash",
+            model=GEMINI_MODEL,
             contents=prompt,
         )
         return (resp.text or "I could not generate an answer right now. Try again.").strip()
@@ -301,7 +302,7 @@ def generate_game_question(grade: int, subject: str) -> Dict[str, Any]:
     )
     try:
         client = genai.Client(api_key=GEMINI_API_KEY)
-        resp = client.models.generate_content(model="gemini-2.5-flash", contents=prompt)
+        resp = client.models.generate_content(model=GEMINI_MODEL, contents=prompt)
         raw = (resp.text or "").strip()
         raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.IGNORECASE).strip()
         parsed = json.loads(raw)
